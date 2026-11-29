@@ -10,7 +10,8 @@ on:
   push:
     paths:
       - ".github/workflows/pauza-maps.yml"
-      - "pauza-maps/**"
+      - "pauza-maps/spain-region.geojson"
+      - "pauza-maps/parkings.py"
   workflow_dispatch:
   schedule:
     - cron: "17 3 3 * *" # monthly, on the 3rd
