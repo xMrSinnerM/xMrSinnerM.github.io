@@ -1,0 +1,133 @@
+name: Pauza truck routing
+
+# Builds what the Pauza Map tab needs for truck directions in Spain and adds
+# it to the "pauza-map-spain" release (the map itself comes from the "Pauza
+# offline maps" workflow):
+# - spain-valhalla.tar: Valhalla routing tiles (truck mode reads height,
+#   weight, width, axle load and hazmat limits from OpenStreetMap), built
+#   with the same Valhalla version as the app's routing engine (3.9.2).
+# - spain-valhalla.json: Valhalla's settings for those tiles; the app puts
+#   its own folder in place of /PAUZA.
+# - spain-search.tsv.gz: names to search for a destination (towns, streets,
+#   industrial estates, companies, ports, truck stops).
+# Data © OpenStreetMap contributors (ODbL), from the Geofabrik extract.
+
+on:
+  push:
+    paths:
+      - ".github/workflows/pauza-routing.yml"
+      - "pauza-maps/search_index.py"
+  workflow_dispatch:
+  schedule:
+    - cron: "47 4 3 * *" # monthly, on the 3rd
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pauza-routing
+  cancel-in-progress: false
+
+jobs:
+  spain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: pauza-map-spain
+      VALHALLA: ghcr.io/valhalla/valhalla:3.9.2
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get OpenStreetMap for Spain
+        run: |
+          mkdir -p work out
+          curl -fsSL --retry 5 --retry-all-errors -o work/spain.osm.pbf https://download.geofabrik.de/europe/spain-latest.osm.pbf
+          ls -l work
+
+      - name: Valhalla routing tiles
+        run: |
+          docker pull -q "$VALHALLA"
+          V="docker run --rm -u $(id -u):$(id -g) -v $PWD/work:/data $VALHALLA"
+          $V valhalla_build_config \
+            --mjolnir-tile-dir /data/tiles \
+            --mjolnir-tile-extract /data/spain-valhalla.tar \
+            --mjolnir-admin /data/admins.sqlite \
+            --mjolnir-timezone /data/timezones.sqlite \
+            --mjolnir-concurrency 4 > work/valhalla.json
+          $V valhalla_build_admins -c /data/valhalla.json /data/spain.osm.pbf
+          $V valhalla_build_timezones > work/timezones.sqlite || echo "::warning::no time zones"
+          $V valhalla_build_tiles -c /data/valhalla.json /data/spain.osm.pbf
+          $V valhalla_build_extract -c /data/valhalla.json -v --overwrite
+          ls -l work
+          mv work/spain-valhalla.tar out/
+          # The app's own folder takes the place of /PAUZA. The tile folder
+          # is not shipped: everything is read from the tar.
+          python3 - <<'PY'
+          import json
+          c = json.load(open("work/valhalla.json"))
+          m = c["mjolnir"]
+          m["tile_dir"] = "/PAUZA/tiles"
+          m["tile_extract"] = "/PAUZA/spain-valhalla.tar"
+          m["admin"] = "/PAUZA/admins.sqlite"
+          m["timezone"] = "/PAUZA/timezones.sqlite"
+          m.pop("traffic_extract", None)
+          m["traffic_extract"] = "/PAUZA/no-traffic.tar"
+          json.dump(c, open("out/spain-valhalla.json", "w"), indent=1)
+          PY
+          size=$(stat -c %s out/spain-valhalla.tar)
+          echo "Routing tiles: $size bytes"
+          [ "$size" -lt 2000000000 ] || { echo "routing tiles too big for a release file"; exit 1; }
+
+      - name: Test a truck route (Madrid to Valencia)
+        run: |
+          cp out/spain-valhalla.tar work/
+          python3 - <<'PY'
+          import json
+          c = json.load(open("out/spain-valhalla.json"))
+          s = json.dumps(c).replace("/PAUZA", "/data")
+          open("work/test.json", "w").write(s)
+          req = {"locations": [{"lat": 40.4168, "lon": -3.7038}, {"lat": 39.4699, "lon": -0.3763}],
+                 "costing": "truck", "costing_options": {"truck": {"height": 4.0, "width": 2.55, "length": 16.5, "weight": 40, "axle_load": 11.5}},
+                 "directions_options": {"units": "kilometers", "language": "es-ES"}}
+          open("work/req.json", "w").write(json.dumps(req))
+          PY
+          docker run --rm -v $PWD/work:/data $VALHALLA valhalla_service /data/test.json route "$(cat work/req.json)" > work/res.json
+          python3 -c "import json;r=json.load(open('work/res.json'));s=r['trip']['summary'];print('km',s['length'],'h',s['time']/3600);assert 300<s['length']<420"
+
+      - name: Search names
+        run: |
+          sudo apt-get install -y -qq osmium-tool > /dev/null
+          osmium tags-filter work/spain.osm.pbf \
+            n/place=city,town,village,hamlet,suburb,quarter,neighbourhood,locality,isolated_dwelling \
+            nwr/landuse=industrial,port,logistics nwr/industrial nwr/man_made=works \
+            nwr/building=warehouse,industrial nwr/office=company,logistics nwr/shop=wholesale \
+            nwr/amenity=fuel,parking,marketplace nwr/highway=services,rest_area nwr/aeroway=aerodrome \
+            w/highway=motorway,trunk,primary,secondary,tertiary,unclassified,residential,service,living_street,road \
+            -o work/search.osm.pbf --overwrite
+          osmium export work/search.osm.pbf -f geojsonseq --geometry-types=point,linestring,polygon \
+            -o work/search.geojsonseq --overwrite
+          python3 pauza-maps/search_index.py work/search.geojsonseq out/spain-search.tsv.gz
+
+      - name: Describe and publish
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, datetime
+          def sha(p):
+              h = hashlib.sha256()
+              with open(p, "rb") as f:
+                  for b in iter(lambda: f.read(1 << 20), b""):
+                      h.update(b)
+              return h.hexdigest()
+          names = ("spain-valhalla.tar", "spain-valhalla.json", "spain-search.tsv.gz")
+          meta = {"country": "ES", "valhalla": "3.9.2",
+                  "made": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "attribution": "© OpenStreetMap contributors",
+                  "files": {n: {"bytes": os.path.getsize("out/" + n), "sha256": sha("out/" + n)} for n in names}}
+          json.dump(meta, open("out/spain-routing.json", "w"), indent=1)
+          print(json.dumps(meta, indent=1))
+          PY
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --title "Pauza map: Spain" --notes "Offline map of Spain for the Pauza app. Map data © OpenStreetMap contributors (ODbL 1.0)." --target "$GITHUB_SHA"
+          fi
+          gh release upload "$TAG" out/spain-valhalla.tar out/spain-valhalla.json out/spain-search.tsv.gz out/spain-routing.json --clobber
