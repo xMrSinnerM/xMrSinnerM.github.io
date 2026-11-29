@@ -1,0 +1,107 @@
+name: Pauza offline maps
+
+# Builds the offline map of Spain for the Pauza app's Map tab and publishes
+# it as the "pauza-map-spain" release of this public repository, where the
+# app downloads it. The map comes from the free Protomaps daily build of
+# OpenStreetMap (ODbL, "© OpenStreetMap contributors"); the truck parkings
+# come from OpenStreetMap through the Overpass API.
+
+on:
+  push:
+    paths:
+      - ".github/workflows/pauza-maps.yml"
+      - "pauza-maps/**"
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 3 * *" # monthly, on the 3rd
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pauza-maps
+  cancel-in-progress: false
+
+jobs:
+  spain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: pauza-map-spain
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the pmtiles tool
+        run: |
+          gh release download -R protomaps/go-pmtiles -p '*_Linux_x86_64.tar.gz' -D "$RUNNER_TEMP/pm"
+          tar -xzf "$RUNNER_TEMP"/pm/*.tar.gz -C "$RUNNER_TEMP/pm"
+          sudo install "$RUNNER_TEMP/pm/pmtiles" /usr/local/bin/pmtiles
+          pmtiles version || true
+
+      - name: Find the newest OpenStreetMap build
+        run: |
+          src=""
+          for i in $(seq 0 20); do
+            d=$(date -u -d "-$i day" +%Y%m%d)
+            if curl -sfI "https://build.protomaps.com/$d.pmtiles" > /dev/null; then src="$d"; break; fi
+          done
+          [ -n "$src" ] || { echo "no Protomaps build found in the last 20 days"; exit 1; }
+          echo "BUILD=$src" >> "$GITHUB_ENV"
+          echo "Using build $src"
+
+      - name: Cut out Spain (full detail)
+        run: |
+          mkdir -p out
+          pmtiles extract "https://build.protomaps.com/$BUILD.pmtiles" out/spain.pmtiles \
+            --region=pauza-maps/spain-region.geojson --maxzoom=15 --download-threads=8
+          size=$(stat -c %s out/spain.pmtiles)
+          echo "Size at zoom 15: $size bytes"
+          # A release file may be at most 2 GB: zoom 14 is still detailed,
+          # the app zooms the last level in.
+          if [ "$size" -gt 2000000000 ]; then
+            rm out/spain.pmtiles
+            pmtiles extract "https://build.protomaps.com/$BUILD.pmtiles" out/spain.pmtiles \
+              --region=pauza-maps/spain-region.geojson --maxzoom=14 --download-threads=8
+            echo "Size at zoom 14: $(stat -c %s out/spain.pmtiles) bytes"
+          fi
+          pmtiles verify out/spain.pmtiles
+          pmtiles show out/spain.pmtiles | head -40
+
+      - name: Truck parkings, service areas and truck fuel stations
+        run: |
+          for i in 1 2 3; do
+            if curl -sf --max-time 1200 -o "$RUNNER_TEMP/overpass.json" \
+                 --data-urlencode "data@pauza-maps/parkings.overpassql" \
+                 https://overpass-api.de/api/interpreter; then break; fi
+            echo "Overpass busy, trying again"; sleep $((i * 60))
+          done
+          python3 pauza-maps/parkings.py "$RUNNER_TEMP/overpass.json" out/spain-parkings.geojson
+
+      - name: Describe the files
+        run: |
+          python3 - <<'EOF'
+          import hashlib, json, os, datetime
+          def sha(p):
+              h = hashlib.sha256()
+              with open(p, "rb") as f:
+                  for b in iter(lambda: f.read(1 << 20), b""):
+                      h.update(b)
+              return h.hexdigest()
+          files = {n: {"bytes": os.path.getsize("out/" + n), "sha256": sha("out/" + n)}
+                   for n in ("spain.pmtiles", "spain-parkings.geojson")}
+          meta = {"country": "ES", "build": os.environ["BUILD"],
+                  "made": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "attribution": "© OpenStreetMap contributors", "files": files}
+          json.dump(meta, open("out/spain.json", "w"), indent=1)
+          print(json.dumps(meta, indent=1))
+          EOF
+
+      - name: Publish the release
+        run: |
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --title "Pauza map: Spain" \
+              --notes "Offline map of Spain for the Pauza app. Map data © OpenStreetMap contributors (ODbL 1.0), from the Protomaps build of OpenStreetMap." \
+              --target "$GITHUB_SHA"
+          fi
+          gh release upload "$TAG" out/spain.pmtiles out/spain-parkings.geojson out/spain.json --clobber
