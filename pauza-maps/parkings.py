@@ -18,7 +18,8 @@ def kind(t):
         return "services"
     if t.get("highway") == "rest_area":
         return "rest_area"
-    if t.get("amenity") == "fuel":
+    # Only fuel stations mapped as open to trucks or selling truck diesel.
+    if t.get("amenity") == "fuel" and (t.get("hgv") in TRUCKS or t.get("fuel:HGV_diesel") == "yes"):
         return "fuel"
     if t.get("amenity") == "parking" and (t.get("hgv") in TRUCKS or t.get("parking") == "truck" or "capacity:hgv" in t):
         return "parking"
