@@ -55,6 +55,14 @@ jobs:
             --mjolnir-admin /data/admins.sqlite \
             --mjolnir-timezone /data/timezones.sqlite \
             --mjolnir-concurrency 4 > work/valhalla.json
+          # Only roads a truck can drive: no footways, cycle paths or private
+          # driveways. That keeps the tiles under the 2 GB of a release file.
+          python3 - <<'PY'
+          import json
+          c = json.load(open("work/valhalla.json"))
+          c["mjolnir"].update(include_pedestrian=False, include_bicycle=False, include_driveways=False, include_platforms=False)
+          json.dump(c, open("work/valhalla.json", "w"), indent=1)
+          PY
           $V valhalla_build_admins -c /data/valhalla.json /data/spain.osm.pbf
           $V valhalla_build_timezones > work/timezones.sqlite || echo "::warning::no time zones"
           $V valhalla_build_tiles -c /data/valhalla.json /data/spain.osm.pbf
