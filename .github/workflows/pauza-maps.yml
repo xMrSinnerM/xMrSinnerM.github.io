@@ -4,7 +4,7 @@ name: Pauza offline maps
 # it as the "pauza-map-spain" release of this public repository, where the
 # app downloads it. The map comes from the free Protomaps daily build of
 # OpenStreetMap (ODbL, "© OpenStreetMap contributors"); the truck parkings
-# come from OpenStreetMap through the Overpass API.
+# come from the Geofabrik extract of OpenStreetMap for Spain.
 
 on:
   push:
@@ -70,13 +70,14 @@ jobs:
 
       - name: Truck parkings, service areas and truck fuel stations
         run: |
-          for i in 1 2 3; do
-            if curl -sf --max-time 1200 -o "$RUNNER_TEMP/overpass.json" \
-                 --data-urlencode "data@pauza-maps/parkings.overpassql" \
-                 https://overpass-api.de/api/interpreter; then break; fi
-            echo "Overpass busy, trying again"; sleep $((i * 60))
-          done
-          python3 pauza-maps/parkings.py "$RUNNER_TEMP/overpass.json" out/spain-parkings.geojson
+          sudo apt-get install -y -qq osmium-tool > /dev/null
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/spain.osm.pbf" https://download.geofabrik.de/europe/spain-latest.osm.pbf
+          osmium tags-filter "$RUNNER_TEMP/spain.osm.pbf" nwr/amenity=parking,fuel nwr/highway=services,rest_area \
+            -o "$RUNNER_TEMP/places.osm.pbf" --overwrite
+          osmium export "$RUNNER_TEMP/places.osm.pbf" -f geojsonseq -a type,id --geometry-types=point,polygon \
+            -o "$RUNNER_TEMP/places.geojsonseq" --overwrite
+          python3 pauza-maps/parkings.py "$RUNNER_TEMP/places.geojsonseq" out/spain-parkings.geojson
+          ls -l out
 
       - name: Describe the files
         run: |
