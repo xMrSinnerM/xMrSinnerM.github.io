@@ -27,7 +27,7 @@ concurrency:
 jobs:
   spain:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: pauza-map-spain
@@ -37,7 +37,7 @@ jobs:
       - name: Get OpenStreetMap for Spain
         run: |
           mkdir -p work out
-          curl -fsSL --retry 5 --retry-all-errors -o work/spain.osm.pbf https://download.geofabrik.de/europe/spain-latest.osm.pbf
+          curl -fsSL --retry 5 --retry-all-errors --speed-limit 200000 --speed-time 60 --max-time 1800 -o work/spain.osm.pbf https://download.geofabrik.de/europe/spain-latest.osm.pbf
           sudo apt-get install -y -qq osmium-tool > /dev/null
 
       - name: Search names
