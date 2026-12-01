@@ -3,7 +3,9 @@ places exported by osmium (GeoJSON sequence): towns and villages, industrial
 estates, companies and warehouses, ports, truck stops and named streets.
 
 Each line of the output (gzip, tab separated) is:
-    name, kind, longitude, latitude, town
+    name, kind, longitude, latitude, town[, numbers]
+Streets with house numbers have kind "address" and a sixth field: each
+number with its place as a step from the street's middle (see main).
 where town is the nearest town or village (for streets and companies), so
 "Calle Mayor" can be told apart in every town that has one. Streets are kept
 once per name and town.
@@ -18,6 +20,13 @@ import sys
 PLACE_KINDS = {"city", "town", "village", "hamlet", "suburb", "quarter", "neighbourhood", "locality", "isolated_dwelling"}
 # Towns a street or company is named after: the nearest of these.
 TOWN_KINDS = {"city", "town", "village", "hamlet", "suburb", "quarter"}
+
+
+AMENITIES = {"hospital", "clinic", "school", "university", "college", "townhall", "police", "fire_station",
+             "bus_station", "car_wash", "vehicle_inspection", "truck_wash", "restaurant", "cafe", "bar",
+             "fast_food", "pharmacy", "bank", "post_office", "courthouse", "recycling", "waste_transfer_station",
+             "community_centre", "library", "veterinary", "place_of_worship", "theatre", "cinema", "events_venue",
+             "conference_centre", "exhibition_centre", "prison", "ferry_terminal", "car_rental", "driving_school"}
 
 
 def kind_of(t, geom):
@@ -41,6 +50,19 @@ def kind_of(t, geom):
     if t.get("industrial") or t.get("man_made") == "works" or t.get("building") in ("warehouse", "industrial") \
             or t.get("office") in ("company", "logistics") or t.get("shop") == "wholesale":
         return "company"
+    if t.get("shop") in ("supermarket", "hypermarket", "department_store", "mall"):
+        return "supermarket"
+    if t.get("shop") in ("car", "car_repair", "car_parts", "tyres", "truck", "agrarian", "trade", "doityourself",
+                         "hardware", "building_materials", "garden_centre", "furniture", "farm"):
+        return "company"
+    if t.get("shop"):
+        return "shop"
+    if t.get("office") or t.get("craft"):
+        return "company"
+    if t.get("amenity") in AMENITIES:
+        return "amenity"
+    if t.get("tourism") in ("hotel", "motel"):
+        return "hotel"
     if t.get("highway") and geom == "LineString":
         return "street"
     return None
@@ -69,6 +91,7 @@ def clean(s):
 
 def main(src, dst):
     items = []
+    addrs = []
     with open(src, encoding="utf-8") as f:
         for line in f:
             line = line.strip().lstrip("\x1e")
@@ -76,6 +99,10 @@ def main(src, dst):
                 continue
             el = json.loads(line)
             t = el.get("properties") or {}
+            street, number = clean(t.get("addr:street") or ""), clean(t.get("addr:housenumber") or "")
+            if street and number and len(number) <= 8 and " " not in number:
+                c = centre(el["geometry"])
+                addrs.append((street, number, round(c[0], 5), round(c[1], 5)))
             name = clean(t.get("name") or t.get("brand") or "")
             if not name:
                 continue
@@ -111,11 +138,30 @@ def main(src, dst):
                 break
         return best
 
+    # House numbers, one line per street and town: the street's middle, then
+    # every number with its place as a step from there in 1/100000 degree
+    # ("12,-35,20;14,-30,25"), so millions of numbers stay small.
+    streets = {}
+    for street, number, lon, lat in addrs:
+        near = town(lon, lat)
+        streets.setdefault((street.lower(), near.lower()), (street, near, {}))[2].setdefault(number, (lon, lat))
+    with_numbers = {key for key in streets}
+
     seen = set()
     rows = 0
     counts = {}
     with gzip.open(dst, "wt", encoding="utf-8", compresslevel=9) as out:
+        for (sl, tl), (street, near, nums) in streets.items():
+            mlon = round(sum(p[0] for p in nums.values()) / len(nums), 5)
+            mlat = round(sum(p[1] for p in nums.values()) / len(nums), 5)
+            enc = ";".join(f"{n},{round((p[0] - mlon) * 1e5)},{round((p[1] - mlat) * 1e5)}" for n, p in nums.items())
+            out.write(f"{street}\taddress\t{mlon}\t{mlat}\t{near}\t{enc}\n")
+            rows += 1
+            counts["address"] = counts.get("address", 0) + 1
+            counts["numbers"] = counts.get("numbers", 0) + len(nums)
         for name, k, lon, lat in items:
+            if k == "street" and (name.lower(), (town(lon, lat) or "").lower()) in with_numbers:
+                continue  # the same street with its numbers is already there
             near = "" if k in ("city", "town") else town(lon, lat)
             if near == name:
                 near = ""

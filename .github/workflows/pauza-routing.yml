@@ -16,7 +16,6 @@ on:
   push:
     paths:
       - ".github/workflows/pauza-routing.yml"
-      - "pauza-maps/search_index.py"
   workflow_dispatch:
   schedule:
     - cron: "47 4 3 * *" # monthly, on the 3rd

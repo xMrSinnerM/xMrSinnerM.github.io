@@ -1,0 +1,71 @@
+name: Pauza destination search
+
+# Builds the bigger destination search list of the Pauza Map tab and adds it
+# to the "pauza-map-spain" release:
+# - spain-places.tsv.gz: towns, streets with their house numbers, industrial
+#   estates, companies, shops and supermarkets, offices, hospitals and other
+#   public places, ports and truck stops (see pauza-maps/search_index.py).
+# - spain-places.json: its size and checksum, read by the app first.
+# Data © OpenStreetMap contributors (ODbL), from the Geofabrik extract.
+
+on:
+  push:
+    paths:
+      - ".github/workflows/pauza-search.yml"
+      - "pauza-maps/search_index.py"
+  workflow_dispatch:
+  schedule:
+    - cron: "17 6 3 * *" # monthly, on the 3rd, after the routing tiles
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pauza-search
+  cancel-in-progress: false
+
+jobs:
+  spain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: pauza-map-spain
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get OpenStreetMap for Spain
+        run: |
+          mkdir -p work out
+          curl -fsSL --retry 5 --retry-all-errors -o work/spain.osm.pbf https://download.geofabrik.de/europe/spain-latest.osm.pbf
+          sudo apt-get install -y -qq osmium-tool > /dev/null
+
+      - name: Search names
+        run: |
+          osmium tags-filter work/spain.osm.pbf \
+            n/place=city,town,village,hamlet,suburb,quarter,neighbourhood,locality,isolated_dwelling \
+            nwr/landuse=industrial,port,logistics nwr/industrial nwr/man_made=works \
+            nwr/building=warehouse,industrial nwr/office nwr/craft nwr/shop \
+            nwr/amenity nwr/tourism=hotel,motel nwr/highway=services,rest_area nwr/aeroway=aerodrome \
+            nwr/addr:housenumber \
+            w/highway=motorway,trunk,primary,secondary,tertiary,unclassified,residential,service,living_street,road \
+            -o work/search.osm.pbf --overwrite
+          osmium export work/search.osm.pbf -f geojsonseq --geometry-types=point,linestring,polygon \
+            -o work/search.geojsonseq --overwrite
+          python3 pauza-maps/search_index.py work/search.geojsonseq out/spain-places.tsv.gz
+          ls -l out
+          zcat out/spain-places.tsv.gz | wc -c
+
+      - name: Describe and publish
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, datetime
+          p = "out/spain-places.tsv.gz"
+          h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+          meta = {"country": "ES", "made": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "attribution": "© OpenStreetMap contributors",
+                  "files": {"spain-places.tsv.gz": {"bytes": os.path.getsize(p), "sha256": h}}}
+          json.dump(meta, open("out/spain-places.json", "w"), indent=1)
+          print(json.dumps(meta, indent=1))
+          PY
+          gh release upload "$TAG" out/spain-places.tsv.gz out/spain-places.json --clobber
