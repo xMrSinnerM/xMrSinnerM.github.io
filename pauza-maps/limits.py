@@ -76,7 +76,8 @@ def limits(t):
     if ln and ln >= 3:
         out["l"] = ln
     wd = metres(t.get("maxwidth:physical")) or metres(t.get("maxwidth"))
-    if wd:
+    # Below 2 m it is a bollard or a gate on a footpath.
+    if wd and wd >= 2:
         out["wd"] = wd
     return out
 
