@@ -1,0 +1,64 @@
+name: Pauza truck limits
+
+# The truck limit signs of the Pauza Map tab: low bridges, weight, axle,
+# length and width limits and roads closed to trucks in Spain, from the
+# Geofabrik extract of OpenStreetMap (ODbL, "© OpenStreetMap contributors").
+# Published next to the map in the "pauza-map-spain" release; small enough to
+# be rebuilt every week.
+
+on:
+  push:
+    paths:
+      - ".github/workflows/pauza-limits.yml"
+      - "pauza-maps/limits.py"
+  workflow_dispatch:
+  schedule:
+    - cron: "41 4 * * 1" # weekly, on Monday
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pauza-limits
+  cancel-in-progress: false
+
+jobs:
+  spain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: pauza-map-spain
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Roads, bridges and barriers with truck limits
+        run: |
+          sudo apt-get install -y -qq osmium-tool > /dev/null
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/spain.osm.pbf" https://download.geofabrik.de/europe/spain-latest.osm.pbf
+          osmium tags-filter "$RUNNER_TEMP/spain.osm.pbf" \
+            nw/maxheight nw/maxheight:physical nw/maxweight nw/maxweight:hgv nw/maxaxleload \
+            nw/maxlength nw/maxlength:hgv nw/maxwidth nw/maxwidth:physical w/hgv=no \
+            -o "$RUNNER_TEMP/limits.osm.pbf" --overwrite
+          osmium export "$RUNNER_TEMP/limits.osm.pbf" -f geojsonseq -a type,id --geometry-types=point,linestring \
+            -o "$RUNNER_TEMP/limits.geojsonseq" --overwrite
+          mkdir -p out
+          python3 pauza-maps/limits.py "$RUNNER_TEMP/limits.geojsonseq" out/spain-truck-limits.geojson
+          ls -l out
+
+      - name: Describe the file
+        run: |
+          python3 - <<'EOF'
+          import hashlib, json, os, datetime
+          n = "spain-truck-limits.geojson"
+          p = "out/" + n
+          meta = {"country": "ES",
+                  "made": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "attribution": "© OpenStreetMap contributors",
+                  "files": {n: {"bytes": os.path.getsize(p), "sha256": hashlib.sha256(open(p, "rb").read()).hexdigest()}}}
+          json.dump(meta, open("out/spain-limits.json", "w"), indent=1)
+          print(json.dumps(meta, indent=1))
+          EOF
+
+      - name: Publish next to the map
+        run: gh release upload "$TAG" out/spain-truck-limits.geojson out/spain-limits.json --clobber
