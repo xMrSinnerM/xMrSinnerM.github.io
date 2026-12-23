@@ -62,7 +62,9 @@ def tonnes(v):
 def limits(t):
     out = {}
     h = metres(t.get("maxheight:physical")) or metres(t.get("maxheight"))
-    if h:
+    # Below 2.5 m it is a garage or car park entrance, not a road a truck
+    # would try: left out, it would only crowd the towns.
+    if h and h >= 2.5:
         out["h"] = h
     w = tonnes(t.get("maxweight:hgv")) or tonnes(t.get("maxweight"))
     if w:
@@ -119,6 +121,9 @@ def main(src, dst):
                 continue
             node = el["geometry"]["type"] == "Point"
             if not node and t.get("highway") not in ROADS:
+                continue
+            # Car park lanes and private drives are not truck roads.
+            if t.get("service") in ("parking_aisle", "driveway", "drive-through"):
                 continue
             osm = f"{t.get('@type', '')}/{t.get('@id', '')}"
             lim = limits(t)
